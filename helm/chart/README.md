@@ -1608,94 +1608,100 @@ with the chart.
 ### GitHub Action
 
 A composite GitHub Action that turns an `EvalRun` into a pull-request gate is maintained in a **separate repository**
-(so it can be versioned and published independently of the operator). It talks to the cluster only through
-`kubectl` and the `EvalRun` status fields described in [EvalRun Status](#evalrun-status).
+(`arsenalzp/runaieval`, so it can be versioned and published independently of the operator; its README is the full reference).
+It talks to the cluster only through `kubectl` and the `EvalRun` status fields described in [EvalRun Status](#evalrun-status).
+Its verdict rules are the same as those of the [Helm gate templates](#cicd-gate-integrations).
 
 What it does:
 
 1. Selects the `EvalSuite`: `default_evalsuite`, or the value of a PR label `evalsuite:<name>`.
-2. Selects the evaluation type: `rag` by default, `agent` when the PR has the label `type:agent` or `agent`
-   (manual `workflow_dispatch` runs always use `rag`).
-3. Checks that it may `create`, `get` and `patch` `evalruns` in the target namespace, renders an `EvalRun` manifest
-   from a template with `envsubst`, applies it and records the `metadata.generation` it applied. The `EvalRun` is named `pr-<number>-ai-eval` for pull requests and `manual-ai-eval-<run number>`
-   otherwise; the same `EvalRun` is re-applied on every push to the PR (see [Re-applying an EvalRun](#re-applying-an-evalrun-re-evaluation)).
-4. Waits up to 1500 seconds for phase `COMPLETED` or `FAILED` **of that generation**
-   (`status.observedGeneration` equal to the applied generation). If a newer push re-applies the same `EvalRun`
-   in the meantime, the older workflow fails as superseded instead of reporting the newer commit's result.
-5. Writes a job summary and creates or updates one PR comment with phase, verdict, suite, type, commit, the root cause
+2. Checks that it may `create`, `get` and `patch` `evalruns` and `get` `evalsuites` in `default_namespace`.
+3. Reads the `EvalSuite` and chooses the target endpoint and the `EvalRun` template from it (no `type:` label):
+   RAG suite -> `evalrun-rag` (judge + embedder); single-turn agent suite or multi-turn suite with a `deepeval` evaluator ->
+   `evalrun-agent` (judge); multi-turn suite without `deepeval` or `execution.mode: dummy` -> `evalrun-agent-deterministic`
+   (no `spec.llm`). These are the controller's [Judge LLM](#judge-llm-specllm) rules, checked before anything is applied.
+4. Renders the template (built into the action under `.github/templates/`, or your own via `template_path_*`) with `envsubst`,
+   applies it and records the `metadata.generation` it applied. The `EvalRun` is named `pr-<number>-ai-eval` for pull requests
+   and `manual-ai-eval-<run number>` otherwise; the same `EvalRun` is re-applied on every push to the PR
+   (see [Re-applying an EvalRun](#re-applying-an-evalrun-re-evaluation)).
+5. Waits up to `timeout_seconds` (default 1500) for phase `COMPLETED` or `FAILED` **of that generation**, printing the operator's
+   reason while the run is `PENDING` and the conditions on a timeout. If a newer push re-applies the same `EvalRun` in the
+   meantime, the older workflow fails as superseded.
+6. Writes a job summary and creates or updates one PR comment with phase, verdict, suite, type, commit, the root cause
    (`stage` plus `code`, `metric`, `evaluator`, `caseId`, `turnIndex`, `observed`, `required`, `details`, `artifactUri`
-   when the runner reports them) and the `scoresUri` / `gateSummaryUri` / `detailsUri` artifact links.
-6. Fails the workflow unless the phase is `COMPLETED` and the verdict is `PASS` (a `WARN` verdict also fails).
+   when the runner reports them) and every artifact link (multi-turn: also manifest, violations, conversations).
+7. Decides the gate: `PASS` passes; `WARN` passes with a `::warning::` unless `fail_on_warn` is `"true"`; `FAIL`, an unknown
+   verdict, phase `FAILED`, a timeout or a superseded run fail the job.
 
 Inputs:
 
 | Input | Default | Description |
 |---|---|---|
-| `template_path_rag` | `.github/templates/evalrun-rag.yaml.tpl` | `EvalRun` template for RAG evaluation. |
-| `template_path_agent` | `.github/templates/evalrun-agent.yaml.tpl` | `EvalRun` template for agent evaluation. |
-| `endpoint_rag` | `http://k8s:8080/rag/query?debug=true` | RAG target endpoint. |
-| `endpoint_agent` | `http://k8s:8080/agent/invoke` | Agent target endpoint. |
-| `default_namespace` | `default` | Namespace of the `EvalRun`. |
 | `default_evalsuite` | `demo-suite` | `EvalSuite` used when no `evalsuite:` label is set. |
+| `default_namespace` | `default` | Namespace of the `EvalRun` and the `EvalSuite`. |
+| `endpoint_rag` / `endpoint_agent` | `http://k8s:8080/rag/query?debug=true` / `http://k8s:8088/agent/run` | Target endpoint for RAG / agent suites. |
+| `summary_bucket` | `eval-artifacts` | `EvalRun.spec.summaryBucket`. |
+| `llm_model` / `llm_embedder` | empty | `spec.llm.model` (suites with a judge) / `spec.llm.embedder` (RAG suites). |
+| `llm_url` | empty | OpenAI-compatible server inside your perimeter; empty = public OpenAI API. |
+| `llm_api_key_secret` / `llm_api_key_secret_key` | empty / `apiKey` | Secret with the judge API key; required without `llm_url`. |
+| `fail_on_warn` | `false` | `"true"`: a `WARN` verdict fails the job. |
+| `timeout_seconds` | `1500` | Maximum wait for the verdict. |
+| `template_path_rag` / `template_path_agent` / `template_path_agent_deterministic` | empty (built-in) | Custom templates in the caller's repository. |
 
-The templates are rendered with `envsubst`; the variables available to them are `EVALRUN_NAME`, `EVALSUITE_NAME`,
-`NAMESPACE`, `TARGET_ENDPOINT`, `PR_NUMBER`, `GIT_SHA`, `GITHUB_REPOSITORY` and `GITHUB_WORKFLOW`. A minimal template:
+Inputs that the selected suite does not use (e.g. `llm_embedder` for an agent suite) produce a `::notice::`, not an error, so
+one workflow can serve every suite.
 
-```yaml
-apiVersion: ai.evaluation.io/v1alpha1
-kind: EvalRun
-metadata:
-  name: ${EVALRUN_NAME}
-  namespace: ${NAMESPACE}
-spec:
-  suiteRef:
-    name: ${EVALSUITE_NAME}
-  targetEndpoint: "${TARGET_ENDPOINT}"
-  revision:
-    gitSHA: "${GIT_SHA}"
-    prNumber: ${PR_NUMBER}
-```
-
-Usage (replace `<owner>/<action-repo>@<tag>` with the action repository and a release tag):
+Usage:
 
 ```yaml
 name: AI Evaluation Gate
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]   # "labeled" re-runs the gate when PR labels change
+    types: [opened, synchronize, reopened, labeled, unlabeled]   # label changes re-run the gate
   workflow_dispatch:
 
 permissions:
   contents: read
   pull-requests: write   # PR comment
 
+concurrency:
+  group: ai-eval-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   run-evaluation:
     runs-on: self-hosted   # needs kubectl access to the cluster, jq, curl and envsubst (gettext)
+    timeout-minutes: 30    # above timeout_seconds
     steps:
-      - uses: actions/checkout@v4
-
       - name: Run AI Eval Gate
-        uses: <owner>/<action-repo>@<tag>
+        uses: arsenalzp/runaieval@<tag>   # pin a release tag or commit SHA
         with:
           default_namespace: "eval-namespace"
           default_evalsuite: "demo-suite"
           endpoint_rag: "http://rag-service.default.svc:8080/query"
-          endpoint_agent: "http://agent-service.default.svc:8080/invoke"
+          endpoint_agent: "http://agent-service.default.svc:8088/agent/run"
+          summary_bucket: "eval-artifacts"
+          llm_model: "gpt-5-mini"
+          llm_embedder: "text-embedding-3-small"   # RAG suites only
+          llm_api_key_secret: "openai-credentials"
+          # llm_url: "http://vllm.models.svc:8000/v1"   # judge inside your perimeter
+          # fail_on_warn: "true"                         # make WARN block the PR
 ```
 
 Requirements and notes:
 
-- The runner needs a kubeconfig or in-cluster service account allowed to `create`, `get` and `patch` `evalruns` in
-  `default_namespace` (for example a self-hosted or Actions Runner Controller runner in the cluster).
-- The action needs a controller that reports `status.observedGeneration`
+- The runner needs a kubeconfig or in-cluster service account allowed to `create`, `get` and `patch` `evalruns` and `get`
+  `evalsuites` in `default_namespace` (for example a self-hosted or Actions Runner Controller runner in the cluster).
+- The action needs a controller that supports `EvalRun.spec.llm` and reports `status.observedGeneration`
   (see [Re-applying an EvalRun](#re-applying-an-evalrun-re-evaluation)); with an older controller the wait step times out.
 - Pull requests from forks get a read-only `GITHUB_TOKEN`: the PR comment cannot be written and a warning is logged;
   the verdict is still in the job summary and still decides the job result.
-- Label and input values are passed to the shell through environment variables, not interpolated into scripts.
+- Label and input values are passed to the shell through environment variables, not interpolated into scripts; values
+  containing quotes, backslashes or newlines are rejected.
 - Re-running a workflow for the same commit does not re-evaluate: the applied spec is unchanged, so its existing
   result is returned. A re-evaluation needs a spec change (for example a new commit).
+- Up to v1 the action failed on `WARN`; set `fail_on_warn: "true"` to keep that behaviour.
 
 ---
 
