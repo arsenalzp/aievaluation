@@ -421,13 +421,38 @@ Example:
 `caseId`, `turnIndex`, `observed`, `required` and `artifactUri`. Multi-turn runs add `manifestUri`, `violationsUri`
 and `conversationsUri` to `artifacts`. See [Multi-turn Agent Evaluation](#multi-turn-agent-evaluation).
 
+### Why an EvalRun is PENDING
+
+Before it creates a Job, the controller checks the references and the configuration. If something blocks the run, it stays
+`PENDING`, `status.summary` says why, and one of these conditions is `True` (reason `Pending`, the same text in `message`):
+
+| Condition | Cause |
+|---|---|
+| `SuiteRefMissing` | `EvalRun.spec.suiteRef` is empty. |
+| `SuiteNotFound` | The referenced `EvalSuite` does not exist in the namespace. |
+| `DatasetRefMissing` | `EvalSuite.spec.datasetRef` is empty. |
+| `EvalDatasetNotFound` | The referenced `EvalDataset` does not exist in the namespace. |
+| `DatasetObjectKeyMissing` | `EvalDataset.spec.source.objectKey` is empty. |
+| `SuiteInvalid` | The `EvalSuite` is inconsistent (see [Configure an EvalSuite](#configure-an-evalsuite)). |
+| `LLMInvalid` | `EvalRun.spec.llm` does not fit the suite (see [Judge LLM](#judge-llm-specllm)). |
+
+The controller retries every 30 seconds, so fixing the cause (creating the suite, editing it) lets the same run proceed.
+A blocking condition that no longer applies is set to `False` with reason `Resolved`, so at most one of them is `True`.
+A blocked run also reports `status.observedGeneration` (equal to `metadata.generation`): the controller has evaluated this
+spec. A gate that sees a configuration error (`SuiteRefMissing`, `DatasetRefMissing`, `DatasetObjectKeyMissing`,
+`SuiteInvalid`, `LLMInvalid`) `True` for the generation it applied can therefore fail at once instead of waiting for its
+timeout; the Helm gate templates and the GitHub Action do that. `SuiteNotFound` and `EvalDatasetNotFound` are not treated
+as errors by the gates: the resource may be created after the `EvalRun` (the order of creation does not matter), so they
+keep waiting until it appears or the timeout expires.
+
 ### Re-applying an EvalRun (re-evaluation)
 
 An `EvalRun` can be re-applied under the same name, for example by a CI job that uses one `EvalRun` per pull
 request and applies it again with a new `spec.revision.gitSHA` on every push. Any change to `spec` increases
 `metadata.generation`, and the controller evaluates again:
 
-1. `status.observedGeneration` is the spec generation that the current Job and status belong to.
+1. `status.observedGeneration` is the spec generation that the current Job and status belong to (for a blocked
+   `PENDING` run: the generation that was checked, see [Why an EvalRun is PENDING](#why-an-evalrun-is-pending)).
 2. When `metadata.generation` is greater than `status.observedGeneration`, the controller deletes the previous Job,
    resets the status to `PENDING` (condition `Reevaluating`, reason `SpecChanged`) and creates a new Job.
 3. The first generation keeps the original names (Job `evalrun-<name>`, artifacts under `runs/<name>/`).
@@ -1555,6 +1580,10 @@ until `.status.observedGeneration` equals that generation
 - exits `0` with a warning when the verdict is `WARN` and `fail-on-warn` is `false` (the default), `1` when it is `true`;
 - exits `1` on verdict `FAIL`, an unknown verdict, phase `FAILED`, a timeout (`timeoutSeconds`, default 1500 s),
   or when the same `EvalRun` is re-applied by someone else in the meantime (superseded);
+- exits `1` at once when the run is `PENDING` for that generation with a configuration error `True` (`SuiteRefMissing`,
+  `DatasetRefMissing`, `DatasetObjectKeyMissing`, `SuiteInvalid`, `LLMInvalid`, see
+  [Why an EvalRun is PENDING](#why-an-evalrun-is-pending)), printing the cause. A missing `EvalSuite`/`EvalDataset`
+  (`SuiteNotFound`, `EvalDatasetNotFound`) is waited for: it may be created after the `EvalRun`;
 - prints `status.rootCause` and `status.artifacts` on any verdict other than `PASS`, and the conditions on a timeout.
 
 Use an `evalrun-name` that is unique per evaluated revision (for Argo Rollouts e.g. include
@@ -1602,7 +1631,8 @@ helm upgrade --install evalrun-operator ./helm/chart \
 ```
 
 The gate scripts rely on `status.observedGeneration`, which is reported by controller versions that include
-re-evaluation. With an older controller image they wait until the timeout, so upgrade the controller together
+re-evaluation; blocked `PENDING` runs report it since the controller version that resolves stale blocking conditions.
+With an older controller image a blocked run is reported only after the timeout, so upgrade the controller together
 with the chart.
 
 ### GitHub Action
@@ -1625,8 +1655,10 @@ What it does:
    and `manual-ai-eval-<run number>` otherwise; the same `EvalRun` is re-applied on every push to the PR
    (see [Re-applying an EvalRun](#re-applying-an-evalrun-re-evaluation)).
 5. Waits up to `timeout_seconds` (default 1500) for phase `COMPLETED` or `FAILED` **of that generation**, printing the operator's
-   reason while the run is `PENDING` and the conditions on a timeout. If a newer push re-applies the same `EvalRun` in the
-   meantime, the older workflow fails as superseded.
+   reason while the run is `PENDING` and the conditions on a timeout. A run blocked by a configuration error
+   ([PENDING conditions](#why-an-evalrun-is-pending) other than `SuiteNotFound` / `EvalDatasetNotFound`, which are waited
+   for) fails at once. If a newer push re-applies the same
+   `EvalRun` in the meantime, the older workflow fails as superseded.
 6. Writes a job summary and creates or updates one PR comment with phase, verdict, suite, type, commit, the root cause
    (`stage` plus `code`, `metric`, `evaluator`, `caseId`, `turnIndex`, `observed`, `required`, `details`, `artifactUri`
    when the runner reports them) and every artifact link (multi-turn: also manifest, violations, conversations).

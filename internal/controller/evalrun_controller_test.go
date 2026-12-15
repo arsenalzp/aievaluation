@@ -1643,3 +1643,127 @@ func TestReconcileSetsPendingWhenLLMIsInvalid(t *testing.T) {
 		t.Fatalf("no Job must be created for an invalid spec.llm")
 	}
 }
+
+// ============================================================
+// Pending path: observedGeneration and condition lifecycle
+// ============================================================
+
+func pendingConditionsTrue(run aieval.EvalRun) []string {
+	var out []string
+	for _, t := range PendingConditionTypes {
+		if meta.IsStatusConditionTrue(run.Status.Conditions, t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func TestPendingRunClaimsItsGenerationWithTheCause(t *testing.T) {
+	run := testEvalRun("run-1")
+	run.Generation = 3
+	r := newTestReconciler(t, run) // no EvalSuite
+
+	if _, err := r.Reconcile(context.Background(), reconcileRequest("run-1")); err != nil {
+		t.Fatal(err)
+	}
+	got := getRun(t, r)
+	// Gates wait for observedGeneration == generation; without it a blocked run is only reported after their timeout.
+	if got.Status.ObservedGeneration != 3 || got.Status.Phase != aieval.PhasePending {
+		t.Fatalf("expected PENDING at observedGeneration 3, got phase=%s observed=%d", got.Status.Phase, got.Status.ObservedGeneration)
+	}
+	if blocking := pendingConditionsTrue(got); len(blocking) != 1 || blocking[0] != "SuiteNotFound" {
+		t.Fatalf("expected exactly SuiteNotFound=True, got %v", blocking)
+	}
+	if got.Status.Summary != `EvalSuite "suite-1" not found` {
+		t.Fatalf("summary must name the missing suite, got %q", got.Status.Summary)
+	}
+}
+
+func TestPendingConditionIsResolvedWhenTheCauseIsFixed(t *testing.T) {
+	ctx := context.Background()
+	run := testEvalRun("run-1")
+	run.Generation = 1
+	r := newTestReconciler(t, run, testEvalDataset("dataset-1"))
+
+	if _, err := r.Reconcile(ctx, reconcileRequest("run-1")); err != nil {
+		t.Fatal(err)
+	}
+	if blocking := pendingConditionsTrue(getRun(t, r)); len(blocking) != 1 || blocking[0] != "SuiteNotFound" {
+		t.Fatalf("expected SuiteNotFound=True first, got %v", blocking)
+	}
+
+	// The suite appears later (e.g. applied by GitOps after the EvalRun): the run proceeds.
+	if err := r.Create(ctx, testEvalSuite("suite-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, reconcileRequest("run-1")); err != nil {
+		t.Fatal(err)
+	}
+	got := getRun(t, r)
+	if got.Status.Phase != aieval.PhaseRunning || got.Status.JobRef.Name == "" {
+		t.Fatalf("expected a running Job, got phase=%s job=%q", got.Status.Phase, got.Status.JobRef.Name)
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, "SuiteNotFound")
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "Resolved" {
+		t.Fatalf("a fixed cause must not stay True, got %+v", cond)
+	}
+}
+
+func TestPendingCauseChangeResolvesThePreviousCondition(t *testing.T) {
+	ctx := context.Background()
+	run := testEvalRun("run-1")
+	run.Generation = 1
+	run.Spec.LLM = nil // will be LLMInvalid once the suite exists
+	r := newTestReconciler(t, run, testEvalDataset("dataset-1"))
+
+	if _, err := r.Reconcile(ctx, reconcileRequest("run-1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Create(ctx, testEvalSuite("suite-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, reconcileRequest("run-1")); err != nil {
+		t.Fatal(err)
+	}
+	got := getRun(t, r)
+	if blocking := pendingConditionsTrue(got); len(blocking) != 1 || blocking[0] != "LLMInvalid" {
+		t.Fatalf("only the current cause may be True, got %v", blocking)
+	}
+	if got.Status.ObservedGeneration != 1 || !strings.Contains(got.Status.Summary, "spec.llm") {
+		t.Fatalf("expected observedGeneration 1 and the LLM cause in the summary, got %d %q", got.Status.ObservedGeneration, got.Status.Summary)
+	}
+}
+
+func TestSpecFixOfAPendingRunStartsCleanForTheNewGeneration(t *testing.T) {
+	ctx := context.Background()
+	run := testEvalRun("run-1")
+	run.Generation = 1
+	run.Spec.LLM = nil
+	r := newTestReconciler(t, run, testEvalSuite("suite-1"), testEvalDataset("dataset-1"))
+
+	if _, err := r.Reconcile(ctx, reconcileRequest("run-1")); err != nil {
+		t.Fatal(err)
+	}
+	// The user fixes spec.llm: a new generation. Its gate must not see the old generation's blocking condition.
+	fixed := getRun(t, r)
+	fixed.Spec.LLM = testEvalRun("x").Spec.LLM
+	fixed.Generation = 2
+	if err := r.Update(ctx, &fixed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, reconcileRequest("run-1")); err != nil {
+		t.Fatal(err)
+	}
+	reset := getRun(t, r)
+	if blocking := pendingConditionsTrue(reset); len(blocking) != 0 {
+		t.Fatalf("the new generation must start without the old blocking conditions, got %v", blocking)
+	}
+	if _, err := r.Reconcile(ctx, reconcileRequest("run-1")); err != nil {
+		t.Fatal(err)
+	}
+	running := getRun(t, r)
+	if running.Status.Phase != aieval.PhaseRunning || running.Status.ObservedGeneration != 2 || running.Status.JobRef.Name != "evalrun-run-1-g2" {
+		t.Fatalf("expected generation 2 running as evalrun-run-1-g2, got phase=%s observed=%d job=%q",
+			running.Status.Phase, running.Status.ObservedGeneration, running.Status.JobRef.Name)
+	}
+}

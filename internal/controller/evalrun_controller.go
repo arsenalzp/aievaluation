@@ -177,7 +177,7 @@ func (r *EvalRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	var suite aieval.EvalSuite
 	if err := r.Get(ctx, types.NamespacedName{Name: suiteName.Name, Namespace: run.Namespace}, &suite); err != nil {
 		if apierrors.IsNotFound(err) {
-			return r.setStatusAndRequeue(ctx, &run, aieval.PhasePending, "SuiteNotFound", "Pending", fmt.Sprintf("EvalSuite %q not found", suiteName), 30*time.Second)
+			return r.setStatusAndRequeue(ctx, &run, aieval.PhasePending, "SuiteNotFound", "Pending", fmt.Sprintf("EvalSuite %q not found", suiteName.Name), 30*time.Second)
 		}
 		return ctrl.Result{}, err
 	}
@@ -205,6 +205,13 @@ func (r *EvalRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	if err := validateRunLLM(&run, &suite); err != nil {
 		return r.setStatusAndRequeue(ctx, &run, aieval.PhasePending, "LLMInvalid", "Pending", fmt.Sprintf("EvalRun %q: %v", run.Name, err), 30*time.Second)
+	}
+
+	// 2.2) Nothing blocks the run any more: a blocking condition left from an earlier reconcile is stale.
+	if base := run.DeepCopy(); resolvePendingConditions(&run, "") {
+		if err := r.Status().Patch(ctx, &run, client.MergeFrom(base)); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	// 3) Snapshot suiteSpecHash (Skipped comment block for brevity)
@@ -363,16 +370,52 @@ func (r *EvalRunReconciler) completeEvalRun(ctx context.Context, run *aieval.Eva
 	return r.Status().Update(ctx, run)
 }
 
+// PendingConditionTypes are the conditions that keep an EvalRun PENDING (no Job is created while one is True).
+// The gates (Helm gate templates, GitHub Action) fail as soon as one of them is True for the generation they
+// applied (status.observedGeneration == metadata.generation) - except SuiteNotFound and EvalDatasetNotFound:
+// the resource may still be created (creation order must not matter), so the gates keep waiting for those.
+// Keep the gates' lists in sync with this one.
+var PendingConditionTypes = []string{
+	"SuiteRefMissing", "SuiteNotFound", "DatasetRefMissing", "EvalDatasetNotFound",
+	"DatasetObjectKeyMissing", "SuiteInvalid", "LLMInvalid",
+}
+
+// resolvePendingConditions sets every True pending condition except `keep` to False (reason Resolved):
+// the cause was fixed, or the run is now blocked by another cause. Reports whether anything changed.
+func resolvePendingConditions(run *aieval.EvalRun, keep string) bool {
+	changed := false
+	for _, t := range PendingConditionTypes {
+		if t == keep || !meta.IsStatusConditionTrue(run.Status.Conditions, t) {
+			continue
+		}
+		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+			Type: t, Status: metav1.ConditionFalse, Reason: "Resolved",
+			Message: "no longer blocks the EvalRun", LastTransitionTime: metav1.Now(),
+		})
+		changed = true
+	}
+	return changed
+}
+
+// setStatusAndRequeue records why the run waits (phase, summary and condition) in one status write, so a
+// reader never sees the phase without its reason. A PENDING status also claims the current generation:
+// the controller has evaluated this spec and it is blocked, which lets gates report the cause at once
+// instead of waiting for a Job (a later spec change still resets the run through restartEvalRun).
 func (r *EvalRunReconciler) setStatusAndRequeue(ctx context.Context, run *aieval.EvalRun, phase aieval.Phase, condType, reason, msg string, after time.Duration) (ctrl.Result, error) {
 	patch := client.MergeFrom(run.DeepCopy())
 	run.Status.Phase = phase
 	run.Status.Summary = msg
+	if phase == aieval.PhasePending {
+		run.Status.ObservedGeneration = run.Generation
+		resolvePendingConditions(run, condType)
+	}
+	if condType != "" {
+		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+			Type: condType, Status: metav1.ConditionTrue, Reason: reason, Message: msg, LastTransitionTime: metav1.Now(),
+		})
+	}
 	if err := r.Status().Patch(ctx, run, patch); err != nil {
 		return ctrl.Result{}, err
-	}
-
-	if condType != "" {
-		_ = r.setCondition(ctx, run, condType, metav1.ConditionTrue, reason, msg)
 	}
 	return ctrl.Result{RequeueAfter: after}, nil
 }

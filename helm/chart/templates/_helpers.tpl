@@ -173,6 +173,20 @@ EOF
           *) report; fail "EvalRun is COMPLETED with an unknown verdict '$VERDICT'" ;;
         esac ;;
       FAILED) report; fail "EvalRun execution failed" ;;
+      PENDING)
+        # The controller evaluated this generation and a configuration error blocks it (no Job is created): fail now
+        # instead of waiting for the timeout. PendingConditionTypes in internal/controller/evalrun_controller.go minus
+        # SuiteNotFound / EvalDatasetNotFound: those resources may still be created, so keep waiting for them.
+        BLOCKED=$($CLI get evalrun "$EVALRUN_NAME" -o jsonpath='{range .status.conditions[?(@.status=="True")]}{.type}{"|"}{.message}{"\n"}{end}' 2>/dev/null || true)
+        while IFS='|' read -r CTYPE CMSG; do
+          case "$CTYPE" in
+            SuiteRefMissing|DatasetRefMissing|DatasetObjectKeyMissing|SuiteInvalid|LLMInvalid)
+              fail "EvalRun/$EVALRUN_NAME is blocked ($CTYPE): $CMSG" ;;
+          esac
+        done <<EOF
+$BLOCKED
+EOF
+        ;;
     esac
   fi
   sleep 10
