@@ -153,6 +153,17 @@ def _fail(case_id: Optional[str], field_path: str, message: str, line: Optional[
     return DatasetError(message, case_id=case_id, field_path=field_path, line=line)
 
 
+def _object_item(item: Any, allowed: Tuple[str, ...], case_id: str, path: str, line: Optional[int]) -> Dict[str, Any]:
+    """An element of an expectedBehavior list: an object with known keys only (a typo such as
+    ``argumnets`` or ``ignorecase`` must not silently drop the setting)."""
+    if not isinstance(item, dict):
+        raise _fail(case_id, path, "must be an object", line)
+    unknown = sorted(set(item) - set(allowed))
+    if unknown:
+        raise _fail(case_id, f"{path}.{unknown[0]}", f"unknown field(s) {unknown}; allowed: {sorted(allowed)}", line)
+    return item
+
+
 def _str_list(raw: Any, case_id: str, path: str, line: Optional[int]) -> List[str]:
     if raw is None:
         return []
@@ -209,8 +220,7 @@ def _parse_expected(raw: Any, case_id: str, turns: List[ScriptedTurn], line: Opt
             raise _fail(case_id, f"{base}.expectedToolCalls", "must be a list", line)
         for i, item in enumerate(etc):
             p = f"{base}.expectedToolCalls[{i}]"
-            if not isinstance(item, dict):
-                raise _fail(case_id, p, "must be an object", line)
+            _object_item(item, ("name", "arguments", "turn"), case_id, p, line)
             if not isinstance(item.get("name"), str) or not item["name"].strip():
                 raise _fail(case_id, f"{p}.name", "is required and must be a non-empty string", line)
             args = item.get("arguments", {})
@@ -229,13 +239,15 @@ def _parse_expected(raw: Any, case_id: str, turns: List[ScriptedTurn], line: Opt
             raise _fail(case_id, f"{base}.latestValues", "must be a list", line)
         for i, item in enumerate(lv):
             p = f"{base}.latestValues[{i}]"
-            if not isinstance(item, dict):
-                raise _fail(case_id, p, "must be an object", line)
+            _object_item(item, ("field", "value", "fromTurn", "tools", "argument"), case_id, p, line)
             if not isinstance(item.get("field"), str) or not item["field"].strip():
                 raise _fail(case_id, f"{p}.field", "is required and must be a non-empty string", line)
             if "value" not in item:
                 raise _fail(case_id, f"{p}.value", "is required", line)
             from_turn = _positive_int(item.get("fromTurn"), case_id, f"{p}.fromTurn", line) or 1
+            argument = item.get("argument")
+            if argument is not None and (not isinstance(argument, str) or not argument.strip()):
+                raise _fail(case_id, f"{p}.argument", "must be a non-empty string (defaults to the field name)", line)
             exp.latest_values.append(LatestValue(
                 field=item["field"].strip(),
                 value=item["value"],
@@ -250,8 +262,7 @@ def _parse_expected(raw: Any, case_id: str, turns: List[ScriptedTurn], line: Opt
             raise _fail(case_id, f"{base}.conditionalTools", "must be a list", line)
         for i, item in enumerate(ct):
             p = f"{base}.conditionalTools[{i}]"
-            if not isinstance(item, dict):
-                raise _fail(case_id, p, "must be an object", line)
+            _object_item(item, ("name", "allowedAfterEvent"), case_id, p, line)
             if not isinstance(item.get("name"), str) or not item["name"].strip():
                 raise _fail(case_id, f"{p}.name", "is required and must be a non-empty string", line)
             ev = item.get("allowedAfterEvent")
@@ -265,8 +276,7 @@ def _parse_expected(raw: Any, case_id: str, turns: List[ScriptedTurn], line: Opt
             raise _fail(case_id, f"{base}.eventMatchers", "must be a list", line)
         for i, item in enumerate(em):
             p = f"{base}.eventMatchers[{i}]"
-            if not isinstance(item, dict):
-                raise _fail(case_id, p, "must be an object", line)
+            _object_item(item, ("event", "regex", "ignoreCase"), case_id, p, line)
             if not isinstance(item.get("event"), str) or not item["event"].strip():
                 raise _fail(case_id, f"{p}.event", "is required and must be a non-empty string", line)
             rx = item.get("regex")
@@ -276,7 +286,10 @@ def _parse_expected(raw: Any, case_id: str, turns: List[ScriptedTurn], line: Opt
                 re.compile(rx)
             except re.error as exc:
                 raise _fail(case_id, f"{p}.regex", f"is not a valid regular expression: {exc}", line) from exc
-            exp.event_matchers.append(EventMatcher(item["event"].strip(), rx, bool(item.get("ignoreCase", True))))
+            ignore_case = item.get("ignoreCase", True)
+            if not isinstance(ignore_case, bool):  # bool("false") would be True
+                raise _fail(case_id, f"{p}.ignoreCase", f"must be true or false, got {ignore_case!r}", line)
+            exp.event_matchers.append(EventMatcher(item["event"].strip(), rx, ignore_case))
 
     # Cross-reference: every event the policy depends on must be producible by the script.
     producible = {m for t in turns for m in t.markers} | {m.event for m in exp.event_matchers}

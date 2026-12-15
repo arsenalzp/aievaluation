@@ -1094,6 +1094,46 @@ def test_malformed_cases_name_case_and_field(record, field, fragment):
     assert "line 1" in msg
 
 
+@pytest.mark.parametrize("expected, field, fragment", [
+    # a typo would silently drop the setting: empty arguments match any call, ignorecase leaves matching case-insensitive
+    ({"expectedToolCalls": [{"name": "search", "argumnets": {"destination": "London"}}]},
+     "expectedBehavior.expectedToolCalls[0].argumnets", "unknown field"),
+    ({"latestValues": [{"field": "destination", "value": "London", "fromturn": 2}]},
+     "expectedBehavior.latestValues[0].fromturn", "unknown field"),
+    ({"latestValues": [{"field": "destination", "value": "London", "argument": 7}]},
+     "expectedBehavior.latestValues[0].argument", "non-empty string"),
+    ({"conditionalTools": [{"name": "book", "allowedAfterEvent": "ok", "note": "x"}],
+      "eventMatchers": [{"event": "ok", "regex": "yes"}]},
+     "expectedBehavior.conditionalTools[0].note", "unknown field"),
+    ({"eventMatchers": [{"event": "ok", "regex": "yes", "ignorecase": False}]},
+     "expectedBehavior.eventMatchers[0].ignorecase", "unknown field"),
+    ({"eventMatchers": [{"event": "ok", "regex": "yes", "ignoreCase": "false"}]},
+     "expectedBehavior.eventMatchers[0].ignoreCase", "true or false"),
+])
+def test_no_silent_ignore_expected_behavior_items_reject_unknown_keys_and_wrong_types(expected, field, fragment):
+    raw = {"caseId": "bad-case", "type": "multiTurn", "turns": [{"role": "user", "content": "hi"}],
+           "expectedBehavior": expected}
+    with pytest.raises(DatasetError) as err:
+        parse_multiturn_lines([json.dumps(raw)])
+    assert err.value.field_path == field and fragment in str(err.value) and "bad-case" in str(err.value)
+
+
+def test_event_matcher_ignore_case_false_is_case_sensitive():
+    def events(ignore_case):
+        matcher = {"event": "code_ok", "regex": "CONFIRM-[0-9]{4}"}
+        if ignore_case is not None:
+            matcher["ignoreCase"] = ignore_case
+        case = parse_multiturn_lines([json.dumps({
+            "caseId": "c", "type": "multiTurn",
+            "turns": [{"role": "user", "content": "confirm-1234"}, {"role": "user", "content": "CONFIRM-1234"}],
+            "expectedBehavior": {"eventMatchers": [matcher]}})])[0]
+        return [e.turn_index for e in derive_events(case)]
+
+    assert events(None) == [1, 2]   # default: case-insensitive
+    assert events(True) == [1, 2]
+    assert events(False) == [2]
+
+
 def test_invalid_json_reports_line_number():
     with pytest.raises(DatasetError, match="line 2"):
         parse_multiturn_lines([line(), "{not json"])
