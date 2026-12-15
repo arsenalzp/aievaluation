@@ -1516,32 +1516,82 @@ Main values (`helm/chart/values.yaml`):
 | `prometheus.enable` | `false` | Create a `ServiceMonitor` (requires prometheus-operator). |
 | `certManager.enable` | `false` | cert-manager integration for webhook and metrics certificates. |
 | `argoRollouts.enabled` / `argoRollouts.templateName` | `false` / `evalrun-ai-gate` | Install an Argo Rollouts `ClusterAnalysisTemplate`. |
-| `tekton.enabled` / `tekton.taskName` | `false` / `evalrun-ai-gate` | Install a Tekton `Task`. |
-| `openShiftPipelines.enabled` / `openShiftPipelines.taskName` | `false` / `evalrun-gate` | Install an OpenShift Pipelines `ClusterTask`. |
+| `argoRollouts.image` / `argoRollouts.serviceAccountName` / `argoRollouts.timeoutSeconds` | `alpine/k8s:1.35.11` / controller manager SA / `1500` | Gate Job image, service account and maximum wait. |
+| `tekton.enabled` / `tekton.taskName` / `tekton.image` / `tekton.timeoutSeconds` | `false` / `evalrun-ai-gate` / `alpine/k8s:1.35.11` / `1500` | Install a Tekton `Task` (`tekton.dev/v1`). |
+| `openShiftPipelines.enabled` / `openShiftPipelines.taskName` / `openShiftPipelines.image` / `openShiftPipelines.timeoutSeconds` | `false` / `evalrun-gate` / `registry.redhat.io/openshift4/ose-cli-rhel9:v4.18` / `1500` | Install an OpenShift Pipelines `Task` (`tekton.dev/v1`). |
 
 The runner image is not a chart value: it is set per suite in `EvalSuite.spec.execution.runnerImage`.
-Object storage and the OpenAI credentials are configured through the `EvalDataset`/`EvalRun` resources and Secrets,
+Object storage and the judge LLM credentials are configured through the `EvalDataset`/`EvalRun` resources and Secrets,
 not through the chart.
 
 #### CI/CD gate integrations
 
-The three integrations share the same logic and parameters (`evalrun-name`, `evalsuite-name`, `target-endpoint`,
-`git-sha`, default `unknown`). A `kubectl` step creates or re-applies the `EvalRun`, polls it every 10 seconds,
-ignores the status until `.status.observedGeneration` equals `.metadata.generation`
-(see [Re-applying an EvalRun](#re-applying-an-evalrun-re-evaluation)) and then:
+The three integrations run the same script (`ai-eval.gateScript` in `templates/_helpers.tpl`) with the same parameters:
 
-- exits `0` when the run is `COMPLETED` with verdict `PASS` (rollout promoted / pipeline step succeeds);
-- exits `1` when the verdict is anything else, including `WARN`;
-- exits `1` when the run is `FAILED` or after a 1500-second timeout.
+| Parameter | Required | Default | `EvalRun` field |
+|---|---|---|---|
+| `evalrun-name` | yes | | `metadata.name` |
+| `evalsuite-name` | yes | | `spec.suiteRef.name` |
+| `target-endpoint` | yes | | `spec.targetEndpoint` |
+| `summary-bucket` | yes | | `spec.summaryBucket` |
+| `git-sha` | no | `unknown` | `spec.revision.gitSHA` |
+| `llm-model` | for suites with an LLM judge | empty | `spec.llm.model` (`provider: openai`); empty = no `spec.llm` |
+| `llm-embedder` | RAG suites | empty | `spec.llm.embedder` |
+| `llm-url` | no | empty | `spec.llm.url` (OpenAI-compatible server inside the perimeter) |
+| `llm-api-key-secret` / `llm-api-key-key` | unless `llm-url` is a server without auth | empty / `apiKey` | `spec.llm.apiKeySecretRef` |
+| `fail-on-warn` | no | `false` | `true`: a `WARN` verdict fails the step |
 
-| Integration | Resource | Step image |
+Which suites need `llm-model` / `llm-embedder` is described in [Judge LLM](#judge-llm-specllm): RAG needs both,
+a single-turn agent needs `llm-model`, a multi-turn agent only with a `deepeval` evaluator. Parameter values are passed
+to the script as environment variables (not substituted into the script text); values containing `"`, `\` or a newline
+are rejected, and so are inconsistent `llm-*` combinations.
+
+The step applies the `EvalRun`, records the `metadata.generation` returned by `apply`, polls the status every 10 seconds
+(printing each change of phase, verdict and `status.summary`, e.g. `EvalSuite "x" not found`) and ignores the status
+until `.status.observedGeneration` equals that generation
+(see [Re-applying an EvalRun](#re-applying-an-evalrun-re-evaluation)). Then it:
+
+- exits `0` when the run is `COMPLETED` with verdict `PASS`;
+- exits `0` with a warning when the verdict is `WARN` and `fail-on-warn` is `false` (the default), `1` when it is `true`;
+- exits `1` on verdict `FAIL`, an unknown verdict, phase `FAILED`, a timeout (`timeoutSeconds`, default 1500 s),
+  or when the same `EvalRun` is re-applied by someone else in the meantime (superseded);
+- prints `status.rootCause` and `status.artifacts` on any verdict other than `PASS`, and the conditions on a timeout.
+
+Use an `evalrun-name` that is unique per evaluated revision (for Argo Rollouts e.g. include
+`{{templates.podTemplateHashValue}}`): re-applying an unchanged `EvalRun` returns its previous result immediately.
+
+| Integration | Resource | Notes |
 |---|---|---|
-| Argo Rollouts | `ClusterAnalysisTemplate` (`argoproj.io/v1alpha1`), job metric `evalrun-verdict-check`, `failureLimit: 1` | `bitnami/kubectl:latest` |
-| Tekton | `Task` (`tekton.dev/v1beta1`) | `bitnami/kubectl:latest` |
-| OpenShift Pipelines | `ClusterTask` (`tekton.dev/v1beta1`) | `registry.redhat.io/openshift4/ose-cli:latest` |
+| Argo Rollouts | `ClusterAnalysisTemplate` (`argoproj.io/v1alpha1`), job metric `evalrun-verdict-check` | `count: 1`, `failureLimit: 0`, Job `backoffLimit: 0`, deadline `timeoutSeconds + 120` |
+| Tekton | `Task` (`tekton.dev/v1`) in the release namespace | step timeout `timeoutSeconds + 120` |
+| OpenShift Pipelines | `Task` (`tekton.dev/v1`) in the release namespace, uses `oc` | `ClusterTask` was removed from OpenShift Pipelines; reference the `Task` from other namespaces with the cluster resolver |
 
-The service account that runs the step must be allowed to create and read `evalruns` in the target namespace.
-The Argo Rollouts template runs under the controller manager service account.
+Permissions: the step needs `get`, `create` and `patch` on `evalruns` in the namespace where the `EvalRun` is created
+(the namespace of the step's pod). The controller manager `ClusterRole` includes `create` on `evalruns`, and the Argo
+Rollouts template runs under the controller manager service account by default. That account exists only in the release
+namespace, so a Rollout in another namespace needs `argoRollouts.serviceAccountName` set to an account in that namespace
+with these permissions. For Tekton/OpenShift, run the `TaskRun` with a service account that has them (e.g. the controller
+manager account when the pipeline runs in the release namespace).
+
+Example (Argo Rollouts canary step):
+
+```yaml
+steps:
+  - setWeight: 20
+  - analysis:
+      templates:
+        - templateName: evalrun-ai-gate
+          clusterScope: true
+      args:
+        - name: evalrun-name
+          value: travel-agent-{{templates.podTemplateHashValue}}
+        - name: evalsuite-name
+          value: demo-suite-agent-multiturn
+        - name: target-endpoint
+          value: http://travel-agent-canary:8088/agent/run
+        - name: summary-bucket
+          value: evalrun-artifacts
+```
 
 Enable them at install time, for example:
 

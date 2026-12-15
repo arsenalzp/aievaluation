@@ -9,76 +9,73 @@ metadata:
     app.kubernetes.io/managed-by: Helm
 spec:
   args:
+    # Use a name that is unique per rollout revision (e.g. include {{ "{{" }}templates.podTemplateHashValue}}):
+    # re-applying an unchanged EvalRun returns the previous result immediately.
     - name: evalrun-name
     - name: evalsuite-name
     - name: target-endpoint
+    - name: summary-bucket
     - name: git-sha
       value: "unknown"
+    # Judge LLM (EvalRun.spec.llm); leave llm-model empty for suites without an LLM judge.
+    - name: llm-model
+      value: ""
+    - name: llm-embedder
+      value: ""
+    - name: llm-url
+      value: ""
+    - name: llm-api-key-secret
+      value: ""
+    - name: llm-api-key-key
+      value: "apiKey"
+    - name: fail-on-warn
+      value: "false"
   metrics:
     - name: evalrun-verdict-check
-      interval: 10s
-      failureLimit: 1
+      # One measurement = one Job that applies the EvalRun and waits for its verdict.
+      # (An interval without count would repeat the measurement forever.)
+      count: 1
+      failureLimit: 0
       provider:
         job:
           spec:
+            backoffLimit: 0
+            activeDeadlineSeconds: {{ add (int .Values.argoRollouts.timeoutSeconds) 120 }}
             template:
               spec:
-                serviceAccountName: {{ include "ai-eval.resourceName" (dict "suffix" "controller-manager" "context" $) }}
+                # The Job runs in the Rollout's namespace: this service account exists only in the release namespace.
+                serviceAccountName: {{ .Values.argoRollouts.serviceAccountName | default (include "ai-eval.resourceName" (dict "suffix" "controller-manager" "context" $)) }}
                 restartPolicy: Never
                 containers:
                   - name: evalrun-trigger
-                    image: bitnami/kubectl:latest
+                    image: {{ .Values.argoRollouts.image }}
+                    env:
+                      - name: EVALRUN_NAME
+                        value: "{{ "{{" }}args.evalrun-name}}"
+                      - name: EVALSUITE_NAME
+                        value: "{{ "{{" }}args.evalsuite-name}}"
+                      - name: TARGET_ENDPOINT
+                        value: "{{ "{{" }}args.target-endpoint}}"
+                      - name: SUMMARY_BUCKET
+                        value: "{{ "{{" }}args.summary-bucket}}"
+                      - name: GIT_SHA
+                        value: "{{ "{{" }}args.git-sha}}"
+                      - name: LLM_MODEL
+                        value: "{{ "{{" }}args.llm-model}}"
+                      - name: LLM_EMBEDDER
+                        value: "{{ "{{" }}args.llm-embedder}}"
+                      - name: LLM_URL
+                        value: "{{ "{{" }}args.llm-url}}"
+                      - name: LLM_API_KEY_SECRET
+                        value: "{{ "{{" }}args.llm-api-key-secret}}"
+                      - name: LLM_API_KEY_KEY
+                        value: "{{ "{{" }}args.llm-api-key-key}}"
+                      - name: FAIL_ON_WARN
+                        value: "{{ "{{" }}args.fail-on-warn}}"
+                      - name: GATE_TIMEOUT_SECONDS
+                        value: {{ .Values.argoRollouts.timeoutSeconds | quote }}
                     command: ["/bin/sh", "-c"]
                     args:
                       - |
-                        set -euo pipefail
-
-                        echo "Creating EvalRun/{{ "{{" }}args.evalrun-name}}..."
-                        cat <<EOF | kubectl apply -f -
-                        apiVersion: ai.evaluation.io/v1alpha1
-                        kind: EvalRun
-                        metadata:
-                          name: {{ "{{" }}args.evalrun-name}}
-                        spec:
-                          suiteRef:
-                            name: {{ "{{" }}args.evalsuite-name}}
-                          targetEndpoint: "{{ "{{" }}args.target-endpoint}}"
-                          revision:
-                            gitSHA: "{{ "{{" }}args.git-sha}}"
-                        EOF
-
-                        echo "Monitoring EvalRun execution..."
-                        DEADLINE=1500
-                        ELAPSED=0
-
-                        while [ "$ELAPSED" -lt "$DEADLINE" ]; do
-                          PHASE=$(kubectl get evalrun {{ "{{" }}args.evalrun-name}} -o jsonpath='{.status.phase}' 2>/dev/null || true)
-                          VERDICT=$(kubectl get evalrun {{ "{{" }}args.evalrun-name}} -o jsonpath='{.status.verdict}' 2>/dev/null || true)
-                          GEN=$(kubectl get evalrun {{ "{{" }}args.evalrun-name}} -o jsonpath='{.metadata.generation}' 2>/dev/null || true)
-                          OBSERVED=$(kubectl get evalrun {{ "{{" }}args.evalrun-name}} -o jsonpath='{.status.observedGeneration}' 2>/dev/null || true)
-
-                          echo "elapsed=${ELAPSED}s generation=${GEN:-?} observed=${OBSERVED:-0} phase=${PHASE:-PENDING} verdict=${VERDICT:-NONE}"
-
-                          # A status from an earlier spec generation (re-applied EvalRun) is stale: keep waiting.
-                          if [ -z "$GEN" ] || [ "${OBSERVED:-0}" != "$GEN" ]; then
-                            :
-                          elif [ "$PHASE" = "COMPLETED" ]; then
-                            if [ "$VERDICT" = "PASS" ]; then
-                              echo "EvalRun VERDICT IS PASS. Promoting rollout!"
-                              exit 0
-                            else
-                              echo "EvalRun VERDICT IS FAIL ($VERDICT). Aborting rollout!"
-                              exit 1
-                            fi
-                          elif [ "$PHASE" = "FAILED" ]; then
-                            echo "EvalRun execution error!"
-                            exit 1
-                          fi
-
-                          sleep 10
-                          ELAPSED=$((ELAPSED + 10))
-                        done
-
-                        echo "EvalRun Timed Out!"
-                        exit 1
+                        {{- include "ai-eval.gateScript" (dict "cli" "kubectl") | nindent 24 }}
 {{- end }}

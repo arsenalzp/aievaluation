@@ -125,7 +125,7 @@ type EvalRunReconciler struct {
 	GateFetcher func(ctx context.Context, run *aieval.EvalRun, objectStorageEndpoint string) (*aieval.GateSummary, error)
 }
 
-// +kubebuilder:rbac:groups=ai.evaluation.io,resources=evalruns,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=ai.evaluation.io,resources=evalruns,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=ai.evaluation.io,resources=evalruns/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=ai.evaluation.io,resources=evalsuites,verbs=get;list;watch
 // +kubebuilder:rbac:groups=ai.evaluation.io,resources=evaldatasets,verbs=get;list;watch
@@ -134,6 +134,10 @@ type EvalRunReconciler struct {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
+// (The blank line below keeps these package-level markers detached from Reconcile; attached to the function,
+// controller-gen ignored them and config/rbac/role.yaml went stale.)
+
+// Reconcile drives an EvalRun from PENDING to COMPLETED/FAILED.
 func (r *EvalRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	l := log.FromContext(ctx).WithValues("evalrun", req.NamespacedName)
 

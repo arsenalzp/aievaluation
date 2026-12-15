@@ -110,20 +110,31 @@ certManager:
 prometheus:
   enable: false
 
-## Add Argo
+## CI/CD gate integrations. Each one applies an EvalRun, waits for the verdict of the applied generation and
+## exits 0 on PASS (and on WARN unless the step parameter fail-on-warn is "true"). Pin images by tag or digest.
 ##
+## Argo Rollouts ClusterAnalysisTemplate. The analysis Job runs in the Rollout's namespace under serviceAccountName
+## (default: the controller manager service account, which exists only in the release namespace and may create evalruns).
 argoRollouts:
   enabled: false
   templateName: evalrun-ai-gate
+  image: alpine/k8s:1.35.11
+  serviceAccountName: ""
+  # Maximum wait for the verdict; the Job deadline is this value + 120 s.
+  timeoutSeconds: 1500
 
-## Add Tekton
-##
+## Tekton Task (tekton.dev/v1), installed in the release namespace.
+## The TaskRun's service account must be allowed to get, create and patch evalruns.
 tekton:
   enabled: false
   taskName: evalrun-ai-gate
+  image: alpine/k8s:1.35.11
+  timeoutSeconds: 1500
 
-## Add OpenShift Pipelines
-##
+## OpenShift Pipelines Task (tekton.dev/v1, namespaced; ClusterTask was removed from OpenShift Pipelines).
+## Reference it from other namespaces with the cluster resolver.
 openShiftPipelines:
   enabled: false
   taskName: evalrun-gate
+  image: registry.redhat.io/openshift4/ose-cli-rhel9:v4.18
+  timeoutSeconds: 1500

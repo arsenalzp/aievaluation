@@ -1,0 +1,4 @@
+{{- if .Values.openShiftPipelines.enabled }}
+{{- $annotations := dict "tekton.dev/categories" "AI/ML, Testing" "tekton.dev/displayName" "EvalRun AI Gate" "tekton.dev/tags" "ai, rag, agent, evaluation, k8s" }}
+{{- include "ai-eval.gateTask" (dict "values" .Values.openShiftPipelines "cli" "oc" "component" "openshift-integration" "annotations" $annotations "context" $) }}
+{{- end }}
