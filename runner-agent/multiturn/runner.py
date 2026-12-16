@@ -19,7 +19,7 @@ from .checks import (
 )
 from .config import MultiTurnSettings
 from .llm_settings import LLMSettings
-from .dataset import MultiTurnCase
+from .dataset import DatasetPolicy, MultiTurnCase
 from .models import (
     SCHEMA_VERSION, SEVERITY_CRITICAL, SEVERITY_HIGH, SEVERITY_MEDIUM, Conversation, ToolCall, Turn, Violation,
 )
@@ -270,7 +270,8 @@ def evaluate_run(
     artifacts = layout.artifact_uris()
     scores = _scores_payload(run_info, settings, case_results, aggregates, semantic_aggs, regression, builtin.name, llm)
     write_json_artifact(uploader, layout.scores_key, scores)
-    write_json_artifact(uploader, layout.manifest_key, _manifest(run_info, settings, case_results, layout, decision))
+    write_json_artifact(uploader, layout.manifest_key, _manifest(run_info, settings, case_results, layout, decision,
+                                                                     policy=next((c.policy for c in cases if c.policy), None)))
     write_json_artifact(uploader, layout.gate_summary_key, {
         "schemaVersion": "evalrun.gate_summary/v1",
         "evaluationType": "agent",
@@ -390,7 +391,8 @@ def _scores_payload(run_info: Dict[str, Any], settings: MultiTurnSettings, cases
 
 
 def _manifest(run_info: Dict[str, Any], settings: MultiTurnSettings, cases: List[CaseResult],
-              layout: ArtifactLayout, decision: gatemod.GateDecision) -> Dict[str, Any]:
+              layout: ArtifactLayout, decision: gatemod.GateDecision,
+              policy: Optional[DatasetPolicy] = None) -> Dict[str, Any]:
     return {
         "schemaVersion": SCHEMA_VERSION,
         "evalrun": run_info.get("evalrun"),
@@ -401,6 +403,8 @@ def _manifest(run_info: Dict[str, Any], settings: MultiTurnSettings, cases: List
         "verdict": decision.verdict,
         "trials": settings.trials,
         "traceSource": settings.trace_source,
+        # Which policy header gated the run (audit evidence); None when the dataset has none.
+        "datasetPolicy": policy.summary() if policy is not None else None,
         "artifacts": {k: v for k, v in layout.artifact_uris().items()},
         "conversations": [{"caseId": t.case_id, "trial": t.trial, "sessionId": t.conversation.session_id,
                            "status": t.status, "uri": t.conversation_uri} for c in cases for t in c.trials],

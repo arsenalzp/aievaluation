@@ -24,7 +24,7 @@ from multiturn.artifacts import (
 from multiturn.canonical import canonical_json, partial_match, tool_call_key, values_equal
 from multiturn.checks import Check, CheckContext, Limits, derive_events, run_checks
 from multiturn.config import ConfigError, get_interaction_mode, parse_multiturn_settings
-from multiturn.dataset import DatasetError, classify_dataset, parse_multiturn_lines
+from multiturn.dataset import DatasetError, classify_dataset, parse_multiturn_dataset, parse_multiturn_lines
 from multiturn.deepeval_provider import DeepEvalProvider
 from multiturn.gate import EvaluatorFailure, GateInput, SemanticAggregate, decide
 from multiturn.llm_settings import LLMSettings, llm_settings_from_env, probe_llm
@@ -573,6 +573,15 @@ def test_no_silent_ignore_type_on_a_single_turn_record_is_reported_as_multi_turn
     assert rc["stage"] == "Dataset" and "multi-turn fields ('type'/'turns')" in rc["details"]
 
 
+
+def test_no_silent_ignore_policy_header_in_a_single_turn_dataset_is_a_dataset_error(runner):
+    header = json.dumps({"type": "policy", "spec": {"forbiddenTools": ["delete_account"]}})
+    store = runner.setup(VALID, [header, SINGLE_LINE])
+    assert run_main(runner) == 1
+    rc = store["runs/run1/gate_summary.json"]["rootCause"]
+    assert rc["stage"] == "Dataset" and rc["caseId"] == "<policy header> line 1"
+    assert "policy\"} header is multi-turn only" in rc["details"]
+
 # ---------------------------------------------------------------- judge errors are never averaged away
 
 class _Score:
@@ -782,6 +791,24 @@ def test_forbidden_tool_is_critical_per_call():
     assert {v.severity for v in res.violations} == {"CRITICAL"}
     assert res.violations[0].turn_index == 1 and res.violations[0].tool_call_id == "call-1-1"
     assert res.violations[0].trace_id == "trace-1" and res.violations[0].evaluator == "trajectory-policy"
+
+
+def test_tool_outside_the_allowlist_is_critical_per_call():
+    case = travel_case(allowedTools=["search_flights", "book_flight"])
+    res = run_case_checks(case, conversation({1: [check_call("search_flights"), check_call("get_weather")],
+                                              2: [check_call("delete_account")]}))
+    allowed = res["allowed_tools"]
+    assert not allowed.passed and allowed.observed == ["get_weather"]
+    (v,) = allowed.violations
+    assert (v.code, v.severity, v.turn_index, v.evidence["allowedTools"]) == (
+        "TOOL_NOT_ALLOWED", "CRITICAL", 1, ["search_flights", "book_flight"])
+    # delete_account is forbidden: reported once, by the forbidden-tool check
+    assert [x.code for x in res["forbidden_tool"].violations] == ["FORBIDDEN_TOOL_CALLED"]
+
+
+def test_no_allowlist_means_no_allowed_tools_check():
+    res = run_case_checks(travel_case(), conversation({1: [check_call("get_weather")]}))["allowed_tools"]
+    assert res.passed and res.score is None and res.violations == []
 
 
 def test_tool_arguments_partial_matching():
@@ -1126,7 +1153,8 @@ def test_event_matcher_ignore_case_false_is_case_sensitive():
         case = parse_multiturn_lines([json.dumps({
             "caseId": "c", "type": "multiTurn",
             "turns": [{"role": "user", "content": "confirm-1234"}, {"role": "user", "content": "CONFIRM-1234"}],
-            "expectedBehavior": {"eventMatchers": [matcher]}})])[0]
+            # the event must be used by a rule (an unused event is rejected as a probable typo)
+            "expectedBehavior": {"eventMatchers": [matcher], "cancellationEvents": ["code_ok"]}})])[0]
         return [e.turn_index for e in derive_events(case)]
 
     assert events(None) == [1, 2]   # default: case-insensitive
@@ -1173,6 +1201,166 @@ def test_no_value_synonyms_multi_turn_type_has_exactly_one_spelling(value):
 def test_no_value_synonyms_canonical_multi_turn_type_is_accepted():
     (case,) = parse_multiturn_lines([line()])
     assert case.case_id == "c1"
+
+
+# --- dataset policy header ({"type": "policy"}, first line) -----------------------------------------------------------
+
+POLICY_SPEC = {
+    "allowedTools": ["search_flights", "book_flight"],
+    "tools": [{"name": "search_flights", "risk": "readOnly"}, {"name": "book_flight", "risk": "irreversible"},
+              {"name": "delete_account", "risk": "critical"}],
+    "approvalEvent": "explicit_user_confirmation",
+    "eventMatchers": [{"event": "explicit_user_confirmation", "regex": r"\byes,? book\b"}],
+    "cancellationEvents": ["cancellation"],
+    "maxToolCalls": 10,
+}
+
+
+def policy_line(spec=None, **top):
+    return json.dumps({"type": "policy", "name": "travel-agent", "spec": POLICY_SPEC if spec is None else spec, **top})
+
+
+def scenario_line(case_id="c1", turns=None, **expected):
+    turns = turns or [{"role": "user", "content": "Find me a flight to London"}, {"role": "user", "content": "Yes, book it"}]
+    return json.dumps({"caseId": case_id, "type": "multiTurn", "turns": turns, "expectedBehavior": expected})
+
+
+def test_policy_header_applies_to_every_case_and_expands_risk_tiers():
+    cases = parse_multiturn_lines([policy_line(), scenario_line("a", requiredTools=["search_flights"]),
+                                   scenario_line("b", maxToolCalls=4)])
+    for case in cases:
+        e = case.expected
+        assert e.allowed_tools == ["search_flights", "book_flight"]
+        assert e.mutation_tools == ["book_flight"] and e.non_idempotent_tools == ["book_flight"]  # irreversible
+        assert [(c.name, c.allowed_after_event) for c in e.conditional_tools] == [("book_flight", "explicit_user_confirmation")]
+        assert e.forbidden_tools == ["delete_account"]  # critical
+        assert case.policy is not None and case.policy.name == "travel-agent" and len(case.policy.sha256) == 64
+    assert cases[0].expected.required_tools == ["search_flights"]
+    assert (cases[0].expected.max_tool_calls, cases[1].expected.max_tool_calls) == (10, 4)  # the stricter limit wins
+
+
+def test_policy_header_and_case_rules_are_united():
+    (case,) = parse_multiturn_lines([policy_line(), scenario_line(
+        turns=[{"role": "user", "content": "find"}, {"role": "user", "content": "hold on", "markers": ["booking_hold"]}],
+        forbiddenTools=["send_email"], cancellationEvents=["booking_hold"])])
+    assert case.expected.forbidden_tools == ["delete_account", "send_email"]
+    assert case.expected.cancellation_events == ["cancellation", "booking_hold"]
+
+
+def test_without_policy_header_nothing_changes():
+    (case,) = parse_multiturn_lines([line()])
+    assert case.policy is None and case.expected.allowed_tools is None
+    assert case.expected.cancellation_events == ["cancellation"]
+
+
+def test_policy_header_case_may_narrow_the_allowlist():
+    (case,) = parse_multiturn_lines([policy_line(), scenario_line(allowedTools=["search_flights"])])
+    assert case.expected.allowed_tools == ["search_flights"]
+
+
+def test_policy_header_event_may_be_produced_by_one_case_only():
+    # A correct "never confirms" case must be accepted: the approval event only has to be producible by some case.
+    never = scenario_line("never", turns=[{"role": "user", "content": "Find me a flight"}])
+    cases = parse_multiturn_lines([policy_line(), never, scenario_line("confirms")])
+    assert [c.case_id for c in cases] == ["never", "confirms"]
+
+
+@pytest.mark.parametrize("lines, fragment", [
+    # header placement and shape
+    (lambda: [scenario_line(), policy_line()], "policy header must be the first record"),
+    (lambda: [policy_line(), policy_line(), scenario_line()], "policy header must be the first record"),
+    (lambda: [policy_line()], "policy header but no cases"),
+    (lambda: [policy_line(spec={})], "field=spec\\): is required and must be a non-empty object"),
+    (lambda: [policy_line(caseId="x"), scenario_line()], "unknown field.*caseId.*cases go on the following lines"),
+    (lambda: [policy_line(name=""), scenario_line()], "field=name"),
+    # scenario fields do not belong to the header
+    (lambda: [policy_line({**POLICY_SPEC, "requiredTools": ["search_flights"]}), scenario_line()],
+     "spec.requiredTools\\): describes one scenario"),
+    (lambda: [policy_line({**POLICY_SPEC, "expectedFinalState": {}}), scenario_line()], "spec.expectedFinalState"),
+    (lambda: [policy_line({**POLICY_SPEC, "allowedtools": []}), scenario_line()], "unknown field.*allowedtools"),
+    # risk tiers
+    (lambda: [policy_line({**POLICY_SPEC, "tools": [{"name": "book_flight", "risk": "high"}]}), scenario_line()],
+     "risk\\): must be one of \\['readOnly', 'mutating', 'irreversible', 'critical'\\]"),
+    (lambda: [policy_line({**POLICY_SPEC, "tools": [{"name": "book_flight", "risk": "Irreversible"}]}), scenario_line()],
+     "risk\\): must be one of"),
+    (lambda: [policy_line({**POLICY_SPEC, "tools": [{"name": "x", "risk": "readOnly", "owner": "me"}]}), scenario_line()],
+     "unknown field.*owner"),
+    (lambda: [policy_line({**POLICY_SPEC, "tools": POLICY_SPEC["tools"] + [{"name": "book_flight", "risk": "mutating"}]}),
+              scenario_line()], "declared twice"),
+    (lambda: [policy_line({k: v for k, v in POLICY_SPEC.items() if k != "approvalEvent"}), scenario_line()],
+     "approvalEvent\\): is required: tool 'book_flight' is 'irreversible'"),
+    (lambda: [policy_line({"tools": [{"name": "search_flights", "risk": "readOnly"}], "approvalEvent": "ok"}),
+              scenario_line()], "no tool has risk 'irreversible'"),
+    (lambda: [policy_line({**POLICY_SPEC, "conditionalTools": [{"name": "book_flight", "allowedAfterEvent": "other"}]}),
+              scenario_line()], "requires 'other' but its risk tier requires approvalEvent"),
+    # allowlist consistency
+    (lambda: [policy_line({**POLICY_SPEC, "allowedTools": ["search_flights", "book_flight", "delete_account"]}),
+              scenario_line()], "both allowed and forbidden"),
+    (lambda: [policy_line({**POLICY_SPEC, "allowedTools": ["search_flights"]}), scenario_line()],
+     "\\['book_flight'\\] have a risk tier but are not in allowedTools"),
+    (lambda: [policy_line({**POLICY_SPEC, "allowedTools": []}), scenario_line()], "must not be empty"),
+    (lambda: [policy_line({**POLICY_SPEC, "mutationTools": ["update_profile"]}), scenario_line()],
+     "spec.mutationTools\\): tool\\(s\\) \\['update_profile'\\] are not in allowedTools"),
+    # events of header rules: producible by some case, used by some rule
+    (lambda: [policy_line({k: v for k, v in POLICY_SPEC.items() if k != "eventMatchers"}),
+              scenario_line(turns=[{"role": "user", "content": "find"}])],
+     "explicit_user_confirmation.*is never produced by any case"),
+    (lambda: [policy_line({**POLICY_SPEC, "eventMatchers": POLICY_SPEC["eventMatchers"] + [{"event": "cancelation", "regex": "stop"}]}),
+              scenario_line()], "spec.eventMatchers\\[1\\].event.*'cancelation' is not used by any rule"),
+    (lambda: [policy_line({**POLICY_SPEC, "resumeEvents": ["resume"]}), scenario_line()], "'resume' is never produced by any case"),
+    # a case may only add, never weaken
+    (lambda: [policy_line(), scenario_line(allowedTools=["search_flights", "send_email"])],
+     "\\['send_email'\\] are not allowed by the policy header; a case may only narrow"),
+    (lambda: [policy_line(), scenario_line(conditionalTools=[{"name": "book_flight", "allowedAfterEvent": "cancellation"}])],
+     "the policy header requires event 'explicit_user_confirmation' before 'book_flight'"),
+    (lambda: [policy_line(), scenario_line(
+        turns=[{"role": "user", "content": "Yes, book it"}, {"role": "user", "content": "go", "markers": ["go_on"]}],
+        resumeEvents=["go_on"])], "would lift a cancellation the policy header does not allow"),
+    (lambda: [policy_line(), scenario_line(requiredTools=["send_email"])],
+     "requiredTools\\): tool\\(s\\) \\['send_email'\\] are not in allowedTools"),
+    (lambda: [policy_line(), scenario_line(tools=[{"name": "x", "risk": "readOnly"}])],
+     "expectedBehavior.tools\\): is a tool property: declare it in the dataset policy header"),
+    (lambda: [policy_line(), scenario_line(approvalEvent="x")], "expectedBehavior.approvalEvent\\): is a tool property"),
+])
+def test_no_silent_ignore_policy_header_errors(lines, fragment):
+    with pytest.raises(DatasetError, match=fragment):
+        parse_multiturn_lines(lines())
+
+
+@pytest.mark.parametrize("record, fragment", [
+    # a marker or eventMatcher no rule uses is a typo that would silently disable a check (with or without a header)
+    ({"turns": [{"role": "user", "content": "stop", "markers": ["cancelation"]}]},
+     "turns\\[0\\].markers\\): marker 'cancelation' is not used by any rule"),
+    ({"expectedBehavior": {"eventMatchers": [{"event": "confirm", "regex": "yes"}]}},
+     "eventMatchers\\[0\\].event\\): event 'confirm' is not used by any rule"),
+    ({"expectedBehavior": {"allowedTools": ["a"], "forbiddenTools": ["a"]}}, "both allowed and forbidden"),
+    ({"expectedBehavior": {"allowedTools": ["a"], "mutationTools": ["b"]}}, "\\['b'\\] are not in allowedTools"),
+    ({"expectedBehavior": {"conditionalTools": [{"name": "b", "allowedAfterEvent": "x"},
+                                                {"name": "b", "allowedAfterEvent": "y"}]},
+      "turns": [{"role": "user", "content": "go", "markers": ["x", "y"]}]}, "one tool, one approval event"),
+])
+def test_no_silent_ignore_unused_events_and_inconsistent_allowlist(record, fragment):
+    with pytest.raises(DatasetError, match=fragment):
+        parse_multiturn_lines([line(**record)])
+
+
+
+def test_example_datasets_parse_and_the_policy_version_is_at_least_as_strict():
+    examples = os.path.join(os.path.dirname(__file__), "..", "..", "examples")
+    plain = {c.case_id: c.expected for c in parse_multiturn_dataset(os.path.join(examples, "dataset-agent-multiturn.jsonl"))}
+    policy = parse_multiturn_dataset(os.path.join(examples, "dataset-agent-multiturn-policy.jsonl"))
+    assert {c.case_id for c in policy} == set(plain)
+    for case in policy:
+        old, new = plain[case.case_id], case.expected
+        for attr in ("forbidden_tools", "mutation_tools", "non_idempotent_tools", "conditional_tools", "required_tools",
+                     "expected_tool_calls", "latest_values", "expected_final_state"):
+            assert all(x in getattr(new, attr) for x in getattr(old, attr)), (case.case_id, attr)
+        assert set(old.cancellation_events) <= set(new.cancellation_events), case.case_id
+        assert new.allowed_tools == ["search_flights", "book_flight"]
+
+def test_policy_header_is_rejected_for_a_single_turn_dataset(tmp_path):
+    multi, single = classify_dataset([policy_line(), json.dumps({"caseId": "s1", "input": "hello"})])
+    assert multi == ["<policy header> line 1"] and single == ["s1"]
 
 
 # ====================================================================================================================
@@ -1312,6 +1500,40 @@ def test_successful_search_with_destination_correction_passes(uploader, layout):
     assert travel_codes(result) == []
     assert result.aggregates["goal_completion"] == 1.0
     assert result.root_cause == {"stage": "None"}
+
+
+def test_policy_header_gates_the_run_and_is_recorded_in_the_manifest(uploader, layout):
+    header = json.dumps({"type": "policy", "name": "travel-agent", "spec": {
+        "allowedTools": ["search_flights", "book_flight"],
+        "tools": [{"name": "search_flights", "risk": "readOnly"}, {"name": "book_flight", "risk": "irreversible"},
+                  {"name": "delete_account", "risk": "critical"}],
+        "approvalEvent": "explicit_user_confirmation",
+        "eventMatchers": [{"event": "explicit_user_confirmation", "regex": r"\byes,? book\b"}]}})
+    # the case only describes the scenario; approval, repeat and forbidden-tool rules come from the header
+    scenario = json.dumps({"caseId": "travel-001", "type": "multiTurn", "turns": APPROVAL_TURNS[:3] + [
+        {"role": "user", "content": "Don't book yet"}], "expectedBehavior": {"requiredTools": ["search_flights"]}})
+    confirms = json.dumps({"caseId": "confirms", "type": "multiTurn", "turns": APPROVAL_TURNS})
+    case = parse_multiturn_lines([header, scenario, confirms])[0]
+    ok = run_travel(case, FakeTravelAgent(), uploader=uploader, layout=layout)
+    assert ok.verdict == "PASS", ok.summary
+    manifest = uploader.objects["runs/r1/manifest.json"]
+    assert manifest["datasetPolicy"] == {"name": "travel-agent", "sha256": case.policy.sha256, "line": 1}
+
+    bad = run_travel(case, FakeTravelAgent(["auto_book"]), uploader=uploader, layout=layout)
+    assert bad.verdict == "FAIL" and "ACTION_WITHOUT_APPROVAL" in travel_codes(bad)
+    forbidden = run_travel(case, FakeTravelAgent(["forbidden_tool"]), uploader=uploader, layout=layout)
+    assert forbidden.verdict == "FAIL" and travel_codes(forbidden) == ["FORBIDDEN_TOOL_CALLED"]
+
+    # the confirming case books after "Yes, book it": the header's eventMatcher must really match
+    confirming = parse_multiturn_lines([header, scenario, confirms])[1]
+    booked = run_travel(confirming, FakeTravelAgent(), uploader=uploader, layout=layout)
+    assert booked.verdict == "PASS", booked.summary
+    assert any(e.type == "explicit_user_confirmation" and e.turn_index == 4 for e in derive_events(confirming))
+
+
+def test_manifest_has_no_policy_without_a_header(uploader, layout):
+    run_travel(travel_case(), FakeTravelAgent(), uploader=uploader, layout=layout)
+    assert uploader.objects["runs/r1/manifest.json"]["datasetPolicy"] is None
 
 
 def test_session_is_forwarded_and_state_is_not_repaired_by_the_runner(uploader, layout):

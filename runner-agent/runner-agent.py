@@ -2039,8 +2039,9 @@ def guard_dataset_matches_mode(dataset_path: str, multi_turn: bool) -> None:
             case_id=single_ids[0], field_path="type")
     if not multi_turn and multi_ids:
         raise DatasetError(
-            "case has multi-turn fields ('type'/'turns') but the EvalSuite uses interactionMode=SingleTurn; "
-            "multi-turn cases need \"type\": \"multiTurn\" and spec.evaluation.interactionMode: MultiTurn",
+            "record has multi-turn fields ('type'/'turns') but the EvalSuite uses interactionMode=SingleTurn; "
+            "multi-turn cases need \"type\": \"multiTurn\" and spec.evaluation.interactionMode: MultiTurn "
+            "(the {\"type\": \"policy\"} header is multi-turn only as well)",
             case_id=multi_ids[0], field_path="type")
 
 
