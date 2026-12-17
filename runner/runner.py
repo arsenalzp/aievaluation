@@ -20,7 +20,7 @@ from ragas.metrics.collections import (
     ContextPrecision,
     ContextRecall
 )
-from ragas.metrics import (
+from ragas.metrics.collections import (
     faithfulness,
     answer_relevancy,
     answer_correctness,
@@ -827,7 +827,6 @@ class RagasAdapter:
         ]
         generation_config = {
           "max_completion_tokens": 8192,
-          "max_tokens": 8192
         }
         openai_async_client = AsyncOpenAI(**self._llm.client_kwargs())
         ragas_llm = llm_factory(
