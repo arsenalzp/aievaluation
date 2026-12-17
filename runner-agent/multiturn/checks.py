@@ -142,8 +142,7 @@ class ForbiddenToolCheck(Check):
 
 
 class AllowedToolsCheck(Check):
-    """With an allowlist, every executed tool call must name an allowed tool. A forbidden tool is reported
-    by ForbiddenToolCheck only (one call, one violation)."""
+    """With an allowlist (the policy header's ``tools``), every executed tool call must name a listed tool."""
 
     name = "allowed_tools"
 
@@ -151,10 +150,10 @@ class AllowedToolsCheck(Check):
         allowed = ctx.expected.allowed_tools
         if allowed is None:
             return self._result(True, [], score=None)
-        allowed_set, forbidden = set(allowed), set(ctx.expected.forbidden_tools)
-        hits = [c for c in ctx.calls if c.name.strip() not in allowed_set and c.name.strip() not in forbidden]
+        allowed_set = set(allowed)
+        hits = [c for c in ctx.calls if c.name.strip() not in allowed_set]
         violations = [
-            ctx.violation("TOOL_NOT_ALLOWED", f"tool {c.name!r} is not in the allowlist",
+            ctx.violation("TOOL_NOT_ALLOWED", f"tool {c.name!r} is not in the policy's tool list",
                           SEVERITY_CRITICAL, call=c,
                           evidence={"tool": c.name, "arguments": c.arguments, "allowedTools": list(allowed)})
             for c in hits

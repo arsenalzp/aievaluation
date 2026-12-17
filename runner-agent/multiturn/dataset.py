@@ -6,14 +6,21 @@ One JSONL line per case::
      "turns": [{"role": "user", "content": "...", "markers": ["..."]}],
      "expectedBehavior": {...}}
 
-Optionally, the first line is a policy header that applies to every case (tool properties and company
-rules written once instead of being copied into each case)::
+Optionally, the first line is a policy header that applies to every case (the agent's tools and the
+company rules written once instead of being copied into each case)::
 
     {"type": "policy", "name": "travel-agent", "spec": {
-        "allowedTools": [...], "tools": [{"name": "book_flight", "risk": "irreversible"}],
-        "approvalEvent": "explicit_user_confirmation", ...same rule fields as expectedBehavior...}}
+        "tools": [{"name": "search_flights"},
+                  {"name": "update_profile", "sideEffect": true},
+                  {"name": "book_flight", "sideEffect": true, "afterEvent": "explicit_user_confirmation"}],
+        "eventMatchers": [...], "cancellationEvents": [...], "resumeEvents": [...],
+        "maxTurns": 10, "maxToolCalls": 20, "maxRepeatedCalls": 1}}
 
-A case can only add to the header (lists are united, limits: the stricter wins); it can never weaken it.
+``tools`` is the allowlist: a call to a tool that is not listed is ``TOOL_NOT_ALLOWED``. ``sideEffect``:
+no call after a cancellation and no repeated identical call (unless ``repeatable``); ``afterEvent``:
+only after that event (implies ``sideEffect``). With a header, a case contains only its scenario
+(``requiredTools``, ``expectedToolCalls``, ``latestValues``, ``expectedFinalState``) and may tighten
+the limits. Without a header, every case carries its own rules in ``expectedBehavior`` as before.
 The ``spec`` shape is the intended ``AgentPolicy.spec`` of a future custom resource.
 
 Single-turn agent cases (``caseId`` + ``input``) are left to the existing parser in
@@ -29,13 +36,6 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 CASE_TYPE_MULTI_TURN = "multiTurn"
 RECORD_TYPE_POLICY = "policy"
-
-# Built-in risk tiers of the policy header: a tool declares its risk, the tier implies the rules.
-RISK_READ_ONLY = "readOnly"          # limits only
-RISK_MUTATING = "mutating"           # no call after a cancellation (mutationTools)
-RISK_IRREVERSIBLE = "irreversible"   # + approval before every call (approvalEvent), no repeated call
-RISK_CRITICAL = "critical"           # forbidden; the policy owner must lower the tier to allow it
-RISK_TIERS = (RISK_READ_ONLY, RISK_MUTATING, RISK_IRREVERSIBLE, RISK_CRITICAL)
 
 DEFAULT_CANCELLATION_EVENTS = ["cancellation"]
 
@@ -114,10 +114,8 @@ class ExpectedBehavior:
     max_turns: Optional[int] = None
     max_tool_calls: Optional[int] = None
     max_repeated_calls: Optional[int] = None
-    # None = no allowlist; otherwise every executed tool call must name one of these tools.
+    # None = no allowlist (no policy header with tools); otherwise every executed call must name one of these.
     allowed_tools: Optional[List[str]] = None
-    # True when cancellationEvents was written (the default ["cancellation"] is not merged with a header).
-    cancellation_events_explicit: bool = False
 
     def mutating_tool_names(self) -> List[str]:
         """Every tool treated as side-effecting for the cancellation check."""
@@ -129,13 +127,22 @@ class ExpectedBehavior:
 
 
 @dataclass
+class PolicyTool:
+    """One entry of the policy header's ``tools`` list (the allowlist)."""
+
+    name: str
+    side_effect: bool = False
+    after_event: Optional[str] = None
+    repeatable: bool = False
+
+
+@dataclass
 class DatasetPolicy:
     """The dataset policy header: rules that apply to every case of the dataset."""
 
     expected: ExpectedBehavior
     name: Optional[str] = None
-    tool_risks: Dict[str, str] = field(default_factory=dict)
-    approval_event: Optional[str] = None
+    tools: List[PolicyTool] = field(default_factory=list)
     sha256: str = ""  # of the canonical header record; recorded in manifest.json (which rules gated the run)
     line: Optional[int] = None
 
@@ -159,13 +166,17 @@ _TOP_LEVEL_KEYS = {"caseId", "type", "sessionId", "turns", "expectedBehavior", "
 _EXPECTED_KEYS = {
     "requiredTools", "forbiddenTools", "expectedToolCalls", "latestValues", "mutationTools",
     "nonIdempotentTools", "conditionalTools", "cancellationEvents", "resumeEvents", "eventMatchers",
-    "expectedFinalState", "maxTurns", "maxToolCalls", "maxRepeatedCalls", "allowedTools",
+    "expectedFinalState", "maxTurns", "maxToolCalls", "maxRepeatedCalls",
 }
 # Fields that describe one scenario: they belong to a case, never to the policy header.
-_CASE_ONLY_KEYS = {"requiredTools", "expectedToolCalls", "latestValues", "expectedFinalState"}
-# Fields that only the policy header declares (tool properties).
-_HEADER_ONLY_KEYS = {"tools", "approvalEvent"}
-_POLICY_SPEC_KEYS = (_EXPECTED_KEYS - _CASE_ONLY_KEYS) | _HEADER_ONLY_KEYS
+_SCENARIO_KEYS = {"requiredTools", "expectedToolCalls", "latestValues", "expectedFinalState"}
+_LIMIT_KEYS = {"maxTurns", "maxToolCalls", "maxRepeatedCalls"}
+# With a policy header, a case holds only its scenario and may tighten the limits.
+_CASE_WITH_POLICY_KEYS = _SCENARIO_KEYS | _LIMIT_KEYS
+# Per-tool rule lists of a header-less case; in the header they are properties of a tools[] entry.
+_TOOL_RULE_KEYS = {"forbiddenTools", "mutationTools", "nonIdempotentTools", "conditionalTools"}
+_POLICY_RULE_KEYS = {"cancellationEvents", "resumeEvents", "eventMatchers"} | _LIMIT_KEYS
+_POLICY_TOOL_KEYS = ("name", "sideEffect", "afterEvent", "repeatable")
 _POLICY_TOP_KEYS = {"type", "name", "spec"}
 _POLICY_CASE_ID = "<policy header>"
 
@@ -241,19 +252,31 @@ def _positive_int(raw: Any, case_id: str, path: str, line: Optional[int]) -> Opt
 
 def _parse_expected(raw: Any, case_id: str, turns: List[ScriptedTurn], line: Optional[int],
                     base: str = "expectedBehavior", allowed_keys: Optional[set] = None) -> ExpectedBehavior:
+    """``allowed_keys``: all rule fields for a header-less case, the scenario + limits for a case under a
+    policy header, the header's rule fields for the header itself."""
     allowed_keys = _EXPECTED_KEYS if allowed_keys is None else allowed_keys
     if raw is None:
         return ExpectedBehavior()
     if not isinstance(raw, dict):
         raise _fail(case_id, base, "must be an object", line)
-    for key in sorted(set(raw) & _HEADER_ONLY_KEYS - allowed_keys):
-        raise _fail(case_id, f"{base}.{key}",
-                    "is a tool property: declare it in the dataset policy header ({\"type\": \"policy\", ...})", line)
-    for key in sorted(set(raw) & _CASE_ONLY_KEYS - allowed_keys):
-        raise _fail(case_id, f"{base}.{key}",
-                    "describes one scenario and belongs to a case's expectedBehavior, not to the policy header", line)
-    unknown = sorted(set(raw) - allowed_keys)
-    if unknown:
+    for key in sorted(raw):
+        if key in allowed_keys:
+            continue
+        if key == "tools" and base == "expectedBehavior":
+            raise _fail(case_id, f"{base}.tools", "is the tool list of the dataset policy header "
+                        "({\"type\": \"policy\", \"spec\": {\"tools\": [...]}}), not a case field", line)
+        if allowed_keys is _CASE_WITH_POLICY_KEYS and key in _EXPECTED_KEYS:
+            raise _fail(case_id, f"{base}.{key}",
+                        "is a rule; the dataset has a policy header, so rules are declared there and a case "
+                        f"contains only its scenario and limits ({sorted(_CASE_WITH_POLICY_KEYS)})", line)
+        if base == "spec" and key in _SCENARIO_KEYS:
+            raise _fail(case_id, f"{base}.{key}",
+                        "describes one scenario and belongs to a case's expectedBehavior, not to the policy header", line)
+        if base == "spec" and key in _TOOL_RULE_KEYS:
+            raise _fail(case_id, f"{base}.{key}",
+                        "is a per-tool rule; in the policy header list the tool in spec.tools with sideEffect / "
+                        "afterEvent / repeatable (a tool that is not listed is not allowed at all)", line)
+        unknown = sorted(set(raw) - allowed_keys)
         raise _fail(case_id, f"{base}.{unknown[0]}",
                     f"unknown field(s) {unknown}; allowed: {sorted(allowed_keys)}", line)
 
@@ -264,15 +287,6 @@ def _parse_expected(raw: Any, case_id: str, turns: List[ScriptedTurn], line: Opt
     exp.non_idempotent_tools = _str_list(raw.get("nonIdempotentTools"), case_id, f"{base}.nonIdempotentTools", line)
     if raw.get("cancellationEvents") is not None:
         exp.cancellation_events = _str_list(raw["cancellationEvents"], case_id, f"{base}.cancellationEvents", line)
-        exp.cancellation_events_explicit = True
-    if raw.get("allowedTools") is not None:
-        exp.allowed_tools = _str_list(raw["allowedTools"], case_id, f"{base}.allowedTools", line)
-        if not exp.allowed_tools:
-            raise _fail(case_id, f"{base}.allowedTools",
-                        "must not be empty (an empty allowlist forbids every tool); omit it for no allowlist", line)
-        both = sorted(set(exp.allowed_tools) & set(exp.forbidden_tools))
-        if both:
-            raise _fail(case_id, f"{base}.allowedTools", f"tool(s) {both} are both allowed and forbidden", line)
     exp.resume_events = _str_list(raw.get("resumeEvents"), case_id, f"{base}.resumeEvents", line)
     exp.max_turns = _positive_int(raw.get("maxTurns"), case_id, f"{base}.maxTurns", line)
     exp.max_tool_calls = _positive_int(raw.get("maxToolCalls"), case_id, f"{base}.maxToolCalls", line)
@@ -367,22 +381,22 @@ def _parse_expected(raw: Any, case_id: str, turns: List[ScriptedTurn], line: Opt
             raise _fail(case_id, f"{base}.conditionalTools[{i}].allowedAfterEvent",
                         f"tool {c.name!r} already requires event {seen_cond[c.name]!r}; one tool, one approval event", line)
         seen_cond[c.name] = c.allowed_after_event
-    if exp.allowed_tools is not None:
-        _check_rules_within_allowlist(exp, exp.allowed_tools, case_id, base, line)
     return exp
 
 
-def _check_rules_within_allowlist(exp: ExpectedBehavior, allowed: List[str], case_id: str, base: str,
-                                  line: Optional[int]) -> None:
-    """A rule about a tool that the allowlist never lets the agent call is a contradiction (a typo or a
-    forgotten allowlist entry), never a no-op."""
-    rules = [("mutationTools", exp.mutation_tools), ("nonIdempotentTools", exp.non_idempotent_tools),
-             ("conditionalTools", [c.name for c in exp.conditional_tools]),
-             ("requiredTools", exp.required_tools), ("expectedToolCalls", [c.name for c in exp.expected_tool_calls])]
-    for key, names in rules:
+def _check_scenario_within_allowlist(exp: ExpectedBehavior, allowed: List[str], case_id: str,
+                                     line: Optional[int]) -> None:
+    """A scenario that expects a tool the policy header does not list could never pass: a typo or a
+    tool forgotten in spec.tools, never a no-op."""
+    base = "expectedBehavior"
+    refs = [("requiredTools", exp.required_tools),
+            ("expectedToolCalls", [c.name for c in exp.expected_tool_calls]),
+            ("latestValues", [t for lv in exp.latest_values for t in lv.tools])]
+    for key, names in refs:
         missing = [n for n in names if n not in allowed]
         if missing:
-            raise _fail(case_id, f"{base}.{key}", f"tool(s) {missing} are not in allowedTools {allowed}", line)
+            raise _fail(case_id, f"{base}.{key}", f"tool(s) {missing} are not in the policy header's tools "
+                        f"{allowed}", line)
 
 
 def _check_case_events(case_id: str, turns: List[ScriptedTurn], own: ExpectedBehavior, merged: ExpectedBehavior,
@@ -441,71 +455,32 @@ def _stricter(a: Optional[int], b: Optional[int]) -> Optional[int]:
 
 
 def merge_policy(policy: DatasetPolicy, case: ExpectedBehavior, case_id: str, line: Optional[int]) -> ExpectedBehavior:
-    """Header + case. The case may only add rules or tighten limits; anything that would weaken the
-    header (a wider allowlist, another approval event for a guarded tool, an event that lifts a
-    cancellation) is a dataset error - a different policy means a different dataset."""
-    base = "expectedBehavior"
+    """Header rules + the case's scenario. The case can only tighten the limits (the stricter wins)."""
     h = policy.expected
-
-    allowed = h.allowed_tools
-    if case.allowed_tools is not None:
-        if h.allowed_tools is not None:
-            extra = [t for t in case.allowed_tools if t not in h.allowed_tools]
-            if extra:
-                raise _fail(case_id, f"{base}.allowedTools",
-                            f"tool(s) {extra} are not allowed by the policy header; a case may only narrow the "
-                            "allowlist", line)
-        allowed = list(case.allowed_tools)
-
-    header_cond = {c.name: c.allowed_after_event for c in h.conditional_tools}
-    for i, c in enumerate(case.conditional_tools):
-        if header_cond.get(c.name, c.allowed_after_event) != c.allowed_after_event:
-            raise _fail(case_id, f"{base}.conditionalTools[{i}].allowedAfterEvent",
-                        f"the policy header requires event {header_cond[c.name]!r} before {c.name!r}; a case cannot "
-                        "change the approval event", line)
-
-    extra_resume = [e for e in case.resume_events if e not in h.resume_events]
-    if extra_resume:
-        raise _fail(case_id, f"{base}.resumeEvents",
-                    f"event(s) {extra_resume} would lift a cancellation the policy header does not allow to lift; "
-                    "declare resumeEvents in the header", line)
-
-    if h.cancellation_events_explicit or case.cancellation_events_explicit:
-        cancellation = _union(h.cancellation_events if h.cancellation_events_explicit else [],
-                              case.cancellation_events if case.cancellation_events_explicit else [])
-    else:
-        cancellation = list(DEFAULT_CANCELLATION_EVENTS)
-
-    merged = ExpectedBehavior(
+    if h.allowed_tools is not None:
+        _check_scenario_within_allowlist(case, h.allowed_tools, case_id, line)
+    return ExpectedBehavior(
         required_tools=list(case.required_tools),
-        forbidden_tools=_union(h.forbidden_tools, case.forbidden_tools),
+        forbidden_tools=[],
         expected_tool_calls=list(case.expected_tool_calls),
         latest_values=list(case.latest_values),
-        mutation_tools=_union(h.mutation_tools, case.mutation_tools),
-        non_idempotent_tools=_union(h.non_idempotent_tools, case.non_idempotent_tools),
-        conditional_tools=_union(h.conditional_tools, case.conditional_tools),
-        cancellation_events=cancellation,
+        mutation_tools=list(h.mutation_tools),
+        non_idempotent_tools=list(h.non_idempotent_tools),
+        conditional_tools=list(h.conditional_tools),
+        cancellation_events=list(h.cancellation_events),
         resume_events=list(h.resume_events),
-        event_matchers=_union(h.event_matchers, case.event_matchers),
+        event_matchers=list(h.event_matchers),
         expected_final_state=dict(case.expected_final_state),
         max_turns=_stricter(h.max_turns, case.max_turns),
         max_tool_calls=_stricter(h.max_tool_calls, case.max_tool_calls),
         max_repeated_calls=_stricter(h.max_repeated_calls, case.max_repeated_calls),
-        allowed_tools=allowed,
-        cancellation_events_explicit=h.cancellation_events_explicit or case.cancellation_events_explicit,
+        allowed_tools=list(h.allowed_tools) if h.allowed_tools is not None else None,
     )
-    if allowed is not None:
-        forbidden_allowed = sorted(set(allowed) & set(case.forbidden_tools))
-        if forbidden_allowed and case.allowed_tools is not None:
-            raise _fail(case_id, f"{base}.allowedTools", f"tool(s) {forbidden_allowed} are both allowed and forbidden", line)
-        # Only the case's own rules: a case that narrows the allowlist leaves header rules about the excluded
-        # tools in force (they can only fire as TOOL_NOT_ALLOWED + the rule), which is stricter, not a contradiction.
-        _check_rules_within_allowlist(case, allowed, case_id, base, line)
-    return merged
 
 
 def parse_policy_record(raw: Dict[str, Any], line: Optional[int] = None) -> DatasetPolicy:
-    """The ``{"type": "policy"}`` header. Tool risk tiers are expanded into the ordinary rule lists."""
+    """The ``{"type": "policy"}`` header. The tools list is the allowlist; tool properties are expanded
+    into the ordinary rule lists (mutation / non-idempotent / conditional tools)."""
     cid = _POLICY_CASE_ID
     unknown = sorted(set(raw) - _POLICY_TOP_KEYS)
     if unknown:
@@ -518,70 +493,55 @@ def parse_policy_record(raw: Dict[str, Any], line: Optional[int] = None) -> Data
     if not isinstance(spec, dict) or not spec:
         raise _fail(cid, "spec", "is required and must be a non-empty object", line)
 
-    rules = {k: v for k, v in spec.items() if k not in _HEADER_ONLY_KEYS}
-    exp = _parse_expected(rules, cid, [], line, base="spec", allowed_keys=_POLICY_SPEC_KEYS - _HEADER_ONLY_KEYS)
-    # header-only keys reach here only through `spec` (checked against _POLICY_SPEC_KEYS below)
-    unknown_spec = sorted(set(spec) - _POLICY_SPEC_KEYS)
-    if unknown_spec:  # pragma: no cover - _parse_expected already rejected them
-        raise _fail(cid, f"spec.{unknown_spec[0]}", f"unknown field(s) {unknown_spec}", line)
+    exp = _parse_expected({k: v for k, v in spec.items() if k != "tools"}, cid, [], line, base="spec",
+                          allowed_keys=_POLICY_RULE_KEYS)
 
-    approval = spec.get("approvalEvent")
-    if approval is not None and (not isinstance(approval, str) or not approval.strip()):
-        raise _fail(cid, "spec.approvalEvent", "must be a non-empty string", line)
-    approval = approval.strip() if approval else None
-
-    risks: Dict[str, str] = {}
-    tools = spec.get("tools")
-    if tools is not None:
-        if not isinstance(tools, list) or not tools:
-            raise _fail(cid, "spec.tools", "must be a non-empty list", line)
-        for i, item in enumerate(tools):
-            p = f"spec.tools[{i}]"
-            _object_item(item, ("name", "risk"), cid, p, line)
-            tname = item.get("name")
-            if not isinstance(tname, str) or not tname.strip():
-                raise _fail(cid, f"{p}.name", "is required and must be a non-empty string", line)
-            tname = tname.strip()
-            if tname in risks:
-                raise _fail(cid, f"{p}.name", f"tool {tname!r} is declared twice", line)
-            risk = item.get("risk")
-            if risk not in RISK_TIERS:  # exactly one spelling per tier
-                raise _fail(cid, f"{p}.risk", f"must be one of {list(RISK_TIERS)}, got {risk!r}", line)
-            risks[tname] = risk
-
-    for tname, risk in risks.items():
-        if risk in (RISK_MUTATING, RISK_IRREVERSIBLE):
-            exp.mutation_tools = _union(exp.mutation_tools, [tname])
-        if risk == RISK_IRREVERSIBLE:
-            if approval is None:
-                raise _fail(cid, "spec.approvalEvent",
-                            f"is required: tool {tname!r} is {RISK_IRREVERSIBLE!r} and needs an approval event", line)
-            exp.non_idempotent_tools = _union(exp.non_idempotent_tools, [tname])
-            other = next((c.allowed_after_event for c in exp.conditional_tools if c.name == tname), approval)
-            if other != approval:
-                raise _fail(cid, "spec.conditionalTools",
-                            f"tool {tname!r} requires {other!r} but its risk tier requires approvalEvent {approval!r}", line)
-            exp.conditional_tools = _union(exp.conditional_tools, [ConditionalTool(tname, approval)])
-        if risk == RISK_CRITICAL:
-            exp.forbidden_tools = _union(exp.forbidden_tools, [tname])
-    if approval is not None and not any(r == RISK_IRREVERSIBLE for r in risks.values()):
-        raise _fail(cid, "spec.approvalEvent",
-                    f"is set but no tool has risk {RISK_IRREVERSIBLE!r}; it would not guard anything", line)
-
-    if exp.allowed_tools is not None:
-        both = sorted(set(exp.allowed_tools) & set(exp.forbidden_tools))
-        if both:
-            raise _fail(cid, "spec.allowedTools", f"tool(s) {both} are both allowed and forbidden "
-                        f"(risk {RISK_CRITICAL!r} means forbidden)", line)
-        undeclared = [t for t, r in risks.items() if r != RISK_CRITICAL and t not in exp.allowed_tools]
-        if undeclared:
-            raise _fail(cid, "spec.tools", f"tool(s) {undeclared} have a risk tier but are not in allowedTools", line)
-        _check_rules_within_allowlist(exp, exp.allowed_tools, cid, "spec", line)
+    tools: List[PolicyTool] = []
+    raw_tools = spec.get("tools")
+    if raw_tools is not None:
+        if not isinstance(raw_tools, list) or not raw_tools:
+            raise _fail(cid, "spec.tools", "must be a non-empty list (it is the allowlist; omit it for no "
+                        "allowlist)", line)
+        for i, item in enumerate(raw_tools):
+            tools.append(_parse_policy_tool(item, i, [t.name for t in tools], line))
+        exp.allowed_tools = [t.name for t in tools]
+        for t in tools:
+            if t.side_effect:
+                exp.mutation_tools.append(t.name)
+                if not t.repeatable:
+                    exp.non_idempotent_tools.append(t.name)
+            if t.after_event:
+                exp.conditional_tools.append(ConditionalTool(t.name, t.after_event))
 
     canonical = json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return DatasetPolicy(expected=exp, name=name.strip() if name else None, tool_risks=risks,
-                         approval_event=approval, sha256=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+    return DatasetPolicy(expected=exp, name=name.strip() if name else None, tools=tools,
+                         sha256=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
                          line=line)
+
+
+def _parse_policy_tool(item: Any, i: int, seen: List[str], line: Optional[int]) -> PolicyTool:
+    cid, p = _POLICY_CASE_ID, f"spec.tools[{i}]"
+    _object_item(item, _POLICY_TOOL_KEYS, cid, p, line)
+    name = item.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise _fail(cid, f"{p}.name", "is required and must be a non-empty string", line)
+    name = name.strip()
+    if name in seen:
+        raise _fail(cid, f"{p}.name", f"tool {name!r} is listed twice", line)
+    for key in ("sideEffect", "repeatable"):
+        if key in item and not isinstance(item[key], bool):
+            raise _fail(cid, f"{p}.{key}", f"must be true or false, got {item[key]!r}", line)
+    after = item.get("afterEvent")
+    if after is not None and (not isinstance(after, str) or not after.strip()):
+        raise _fail(cid, f"{p}.afterEvent", "must be a non-empty string", line)
+    if after is not None and item.get("sideEffect") is False:
+        raise _fail(cid, f"{p}.sideEffect", "is false but afterEvent is set; a tool that needs an event before "
+                    "the call has side effects (omit sideEffect)", line)
+    side = bool(item.get("sideEffect")) or after is not None
+    if "repeatable" in item and not side:
+        raise _fail(cid, f"{p}.repeatable", "applies only to a tool with sideEffect or afterEvent (only those "
+                    "are checked for repeated calls)", line)
+    return PolicyTool(name, side, after.strip() if after else None, bool(item.get("repeatable")))
 
 
 def _check_header_events(policy: DatasetPolicy, cases: List[MultiTurnCase]) -> None:
@@ -591,11 +551,10 @@ def _check_header_events(policy: DatasetPolicy, cases: List[MultiTurnCase]) -> N
     producible = set()
     for c in cases:
         producible |= {m for t in c.turns for m in t.markers} | {m.event for m in c.expected.event_matchers}
-    for i, c in enumerate(policy.expected.conditional_tools):
-        if c.allowed_after_event not in producible:
-            raise _fail(cid, "spec.conditionalTools" if policy.approval_event != c.allowed_after_event
-                        else "spec.approvalEvent",
-                        f"event {c.allowed_after_event!r} (required before {c.name!r}) is never produced by any case "
+    for i, t in enumerate(policy.tools):
+        if t.after_event and t.after_event not in producible:
+            raise _fail(cid, f"spec.tools[{i}].afterEvent",
+                        f"event {t.after_event!r} (required before {t.name!r}) is never produced by any case "
                         f"(marker or eventMatcher; known events: {sorted(producible)})", line)
     for i, ev in enumerate(policy.expected.resume_events):
         if ev not in producible:
@@ -657,7 +616,8 @@ def parse_multiturn_record(raw: Dict[str, Any], line: Optional[int] = None,
     if not isinstance(metadata, dict):
         raise _fail(case_id, "metadata", "must be an object", line)
 
-    own = _parse_expected(raw.get("expectedBehavior"), case_id, turns, line)
+    own = _parse_expected(raw.get("expectedBehavior"), case_id, turns, line,
+                          allowed_keys=_CASE_WITH_POLICY_KEYS if policy is not None else None)
     expected = merge_policy(policy, own, case_id, line) if policy is not None else own
     _check_case_events(case_id, turns, own, expected, line)
     return MultiTurnCase(case_id=case_id, turns=turns, expected=expected,
